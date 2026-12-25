@@ -46,7 +46,8 @@ let instructions = """
     version back when writing. Make all changes to a note in one edit_note call.
     One note paragraph is one Markdown line. Formatting: # title, ## heading, ### subheading, \
     * - 1. lists, - [ ] / - [x] checklist, > quote, ``` code, **bold**, *italic*, ~~strike~~, \
-    <u>underline</u>, <mark>highlight</mark>, [link](url), | tables |. Keep ![…](attachment:…) placeholders.
+    <u>underline</u>, <mark>highlight</mark>, [link](url), | tables |. Keep ![…](attachment:…) placeholders \
+    (or pass allow_remove_attachments to remove). Add files with ![label](file:///path).
     To describe many notes: overview with undescribed: true, then one describe_note call.
     """
 

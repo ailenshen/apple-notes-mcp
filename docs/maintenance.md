@@ -294,7 +294,7 @@ All verified on macOS 27.0.1.
 - Tables use GFM: `|` is escaped and line breaks inside a cell become `<br>`. Adjacent tables split automatically wherever a separator row appears.
   - New tables are made with `addTableAttachmentWithText:`, which takes tab-separated text, so cells holding a line break or a tab are set again right after through `TableEditor` (before 2026-10-14, `5<br>箱` read back as `5 箱`).
 - Bold, italic and strikethrough never cover whitespace at the edge of their span: Reader and Parse both produce this form (`normalized()` in Block.swift), so `## 🌾 **草原**`, never `## 🌾** 草原**`, which other Markdown readers show with literal asterisks.
-- Attachments are written `![kind: label](attachment:<id>)` and cannot be added or removed.
+- Attachments are written `![kind: label](attachment:<id>)`. Local files can be added with `![label](file:///path)` (via `-[ICNote addAttachmentWithFileURL:]`, refusing `~/Library` and system paths) and existing attachments can be removed when `allow_remove_attachments` is set (`-[ICAttachment markForDeletion]`).
 - Escape rules: body lines that start with `# * - 1. > | space Tab` get a leading backslash. Inline, `\ * [ ] ~~ <u> <mark>` are escaped.
 - A CR is only stripped when the whole document is CRLF; a lone `\r` inside a note is content.
 

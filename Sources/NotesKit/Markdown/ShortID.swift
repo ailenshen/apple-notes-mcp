@@ -41,13 +41,20 @@ extension Array where Element == Block {
 
     /// Expands shortened attachment ids (as written by the model) to the full ids of the
     /// attachments in `current`. Ids that match none, or several, are left as they are, so the
-    /// writer's attachment check reports them.
+    /// writer's attachment check reports them. Pending file attachments have no id yet.
     public func expandingAttachmentIDs(from current: [Block]) -> [Block] {
-        let known = Set(current.attachmentIDs)
-        return mappingAttachmentIDs { id in
-            if known.contains(id) { return id }
-            let matches = known.filter { $0.lowercased().hasPrefix(id.lowercased()) }
-            return matches.count == 1 ? matches.first! : id
+        let known = Set(current.attachmentIDs.filter { !$0.isEmpty })
+        return map { block in
+            guard case .paragraph(var p) = block else { return block }
+            p.content = p.content.map { inline in
+                guard case .attachment(var ref) = inline, ref.filePath == nil, !ref.id.isEmpty else { return inline }
+                if !known.contains(ref.id) {
+                    let matches = known.filter { $0.lowercased().hasPrefix(ref.id.lowercased()) }
+                    if matches.count == 1 { ref.id = matches.first! }
+                }
+                return .attachment(ref)
+            }
+            return .paragraph(p)
         }
     }
 }

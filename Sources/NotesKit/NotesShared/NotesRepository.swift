@@ -131,15 +131,26 @@ public final class NotesRepository {
             ((state?.value(forKey: "currentLocalVersion") as? Int) ?? 0, (state?.value(forKey: "latestVersionSyncedToCloud") as? Int) ?? 0)
         }
         var pendingTables: [String] = []
-        for case let attachment as NSManagedObject in (note.value(forKey: "attachments") as? Set<NSManagedObject>) ?? []
-        where attachment.value(forKey: "typeUTI") as? String == "com.apple.notes.table"
-            && (attachment.value(forKey: "markedForDeletion") as? Bool) != true
+        var pendingAttachments: [String] = []
+        for attachment in (note.value(forKey: "attachments") as? Set<NSManagedObject>) ?? []
+        where (attachment.value(forKey: "markedForDeletion") as? Bool) != true
         {
-            let (local, synced) = versions(try send(attachment, "cloudState") as? NSObject)
-            if synced < local, let tableID = attachment.value(forKey: "identifier") as? String { pendingTables.append(tableID) }
+            let uti = attachment.value(forKey: "typeUTI") as? String ?? ""
+            let (attLocal, attSynced) = versions(try send(attachment, "cloudState") as? NSObject)
+            var mediaPending = false
+            if let media = attachment.value(forKey: "media") as? NSManagedObject {
+                let (mLocal, mSynced) = versions(try send(media, "cloudState") as? NSObject)
+                mediaPending = mSynced < mLocal
+            }
+            guard attSynced < attLocal || mediaPending, let attID = attachment.value(forKey: "identifier") as? String else { continue }
+            if uti == "com.apple.notes.table" {
+                pendingTables.append(attID)
+            } else {
+                pendingAttachments.append(attID)
+            }
         }
         let (local, synced) = versions(state)
-        return CloudState(local: local, synced: synced, pendingTables: pendingTables)
+        return CloudState(local: local, synced: synced, pendingTables: pendingTables, pendingAttachments: pendingAttachments)
     }
 
     func syncTarget(id: String) throws(NotesError) -> SyncTarget {
@@ -158,7 +169,8 @@ public final class NotesRepository {
     /// lets `transform` produce the new body, and applies it in place. Before writing, the
     /// note's stored data is backed up; after writing, the body is read back and compared.
     public func update(
-        id: String, expectedVersion: String?, _ transform: ([Block]) throws(NotesError) -> [Block]
+        id: String, expectedVersion: String?, allowRemoveAttachments: Bool = false,
+        _ transform: ([Block]) throws(NotesError) -> [Block]
     ) throws(NotesError) -> WriteOutcome {
         let writer = try writer()
         let note = try writer.note(id: id)
@@ -176,8 +188,9 @@ public final class NotesRepository {
             throw .refused("refusing to write: the title must keep starting with \"\(prefix)\" while the write guard is on")
         }
         try backup(note, id: id)
+        let resolved: [Block]
         do {
-            try edit.apply(target)
+            resolved = try edit.apply(target, allowRemoveAttachments: allowRemoveAttachments)
             try writer.save()
         } catch {
             // Drop in-memory edits right away so Notes' autosave cannot persist half a write.
@@ -187,7 +200,7 @@ public final class NotesRepository {
             for attachment in edit.editedTables { writer.context.refresh(attachment, mergeChanges: false) }
             throw error
         }
-        var outcome = try verify(id: id, target: target)
+        var outcome = try verify(id: id, target: resolved)
         outcome.tablesEditedInPlace = edit.editedTables.compactMap { $0.value(forKey: "identifier") as? String }
         return outcome
     }
@@ -235,15 +248,16 @@ public final class NotesRepository {
         guard let note = created as? NSManagedObject, let id = note.value(forKey: "identifier") as? String else {
             throw .frameworkChanged("newEmptyNoteInFolder: returned no note")
         }
+        let resolved: [Block]
         do {
             let edit = try Writer(note: note, context: writer.context)
-                try edit.apply(blocks)
+            resolved = try edit.apply(blocks)
             try writer.save()
         } catch {
             writer.context.rollback()
             throw error
         }
-        return try verify(id: id, target: blocks)
+        return try verify(id: id, target: resolved)
     }
 
     /// Reads the note back through the read-only store and compares it with what was written.

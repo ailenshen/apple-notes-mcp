@@ -23,9 +23,13 @@ final class Writer {
     private var dryRun = false
     /// Tables created during a dry run, keyed by their placeholder id, for verification.
     private var pendingTables: [String: [[String]]] = [:]
+    /// File attachments created during a dry run, keyed by their placeholder slot id.
+    private var pendingFiles: [String: AttachmentRef] = [:]
     /// Real table attachments made before the editing session opens, in insertion order.
     /// Creating one inside beginEditing/endEditing leaves the saved body truncated.
     private var preparedTables: [NSObject] = []
+    /// Real file attachments made before the editing session opens, keyed by slot id.
+    private var preparedFiles: [String: (marker: NSObject, id: String)] = [:]
     /// Table attachments edited in place, so a failed write can refresh them.
     private(set) var editedTables: [NSManagedObject] = []
 
@@ -59,10 +63,28 @@ final class Writer {
 
     // MARK: Apply
 
-    func apply(_ target: [Block]) throws(NotesError) {
+    @discardableResult
+    func apply(_ target: [Block], allowRemoveAttachments: Bool = false) throws(NotesError) -> [Block] {
         let old = try Reader(context: context).blocks(original)
-        try checkAttachments(old: old, new: target)
-        try execute(Self.editScript(old: old, new: target), target: target)
+        let (indexedTarget, newFiles) = Self.indexNewFiles(in: target)
+        let removed = try checkAttachments(old: old, new: indexedTarget, allowRemove: allowRemoveAttachments)
+        var validatedFiles: [(slotID: String, url: URL, ref: AttachmentRef)] = []
+        for item in newFiles {
+            guard let path = item.ref.filePath else { continue }
+            validatedFiles.append((item.slotID, try AttachmentFiles.validate(path), item.ref))
+        }
+        try execute(Self.editScript(old: old, new: indexedTarget), target: indexedTarget, newFiles: validatedFiles, removedAttachments: removed)
+        if preparedFiles.isEmpty { return target }
+        return indexedTarget.map { block in
+            guard case .paragraph(var p) = block else { return block }
+            p.content = p.content.map { inline in
+                guard case .attachment(var ref) = inline, let created = preparedFiles[ref.id] else { return inline }
+                ref.id = created.id
+                ref.filePath = nil
+                return .attachment(ref)
+            }
+            return .paragraph(p)
+        }
     }
 
     /// Replaces the given tables with new ones of the same content (see
@@ -73,23 +95,30 @@ final class Writer {
             guard case .table(let table) = block, ids.contains(table.id) else { continue }
             script += [.insert(line: line + 1, [block]), .delete(line: line, block)]
         }
-        try execute(script, target: blocks)
+        try execute(script, target: blocks, newFiles: [], removedAttachments: [])
     }
 
-    private func execute(_ script: [Op], target: [Block]) throws(NotesError) {
+    private func execute(
+        _ script: [Op], target: [Block],
+        newFiles: [(slotID: String, url: URL, ref: AttachmentRef)],
+        removedAttachments: [String]
+    ) throws(NotesError) {
         let attachmentAttributes = Self.attachmentAttributes(in: original)
-        if script.isEmpty { return }
+        if script.isEmpty && removedAttachments.isEmpty { return }
 
         // Rehearse on the mirror and check the result before touching the note.
         dryRun = true
+        pendingFiles = Dictionary(uniqueKeysWithValues: newFiles.map { ($0.slotID, $0.ref) })
         try run(script, attachments: attachmentAttributes)
-        let rehearsed = try Reader(context: context, pendingTables: pendingTables).blocks(working)
+        let rehearsed = try Reader(context: context, pendingTables: pendingTables, pendingFiles: pendingFiles).blocks(working)
         guard rehearsed == target else {
             let index = zip(rehearsed, target).enumerated().first(where: { $0.element.0 != $0.element.1 })?.offset ?? min(rehearsed.count, target.count)
             throw .failed("internal check failed before writing (line \(index + 1)); the note was not changed")
         }
         dryRun = false
         pendingTables = [:]
+        pendingFiles = [:]
+        preparedFiles = [:]
         working = NSMutableAttributedString(attributedString: original)
         // Tables changed in place live in their own attachment documents, outside the body's
         // editing session; each is checked against its target rows before anything is saved.
@@ -102,9 +131,13 @@ final class Writer {
             for case .table(let table) in blocks { preparedTables.append(try makeTable(table)) }
         }
         preparedTables.reverse()  // consumed with popLast in script order
+        for item in newFiles {
+            preparedFiles[item.slotID] = try makeFileAttachment(url: item.url, label: item.ref.label)
+        }
 
         try call(note, "beginEditing") { try NSShim.send(note, selector: "beginEditing") }
         try run(script, attachments: attachmentAttributes)
+        for id in removedAttachments { try markAttachmentDeleted(id) }
         // In-place edits do not touch the modification date by themselves (verified 2026-10-12).
         note.setValue(Date(), forKey: "modificationDate")
         try call(note, "endEditing") { try NSShim.send(note, selector: "endEditing") }
@@ -119,7 +152,7 @@ final class Writer {
                 try deleteLine(line)
                 if case .table(let table) = block, !dryRun { try markAttachmentDeleted(table.id) }
             case .insert(let line, let blocks):
-                try insertLines(blocks, at: line)
+                try insertLines(blocks, at: line, attachments: attachments)
             case .modify(let line, let from, let to):
                 try modifyParagraph(line: line, from: from, to: to, attachments: attachments)
             case .modifyTable(_, let from, let to):
@@ -129,23 +162,45 @@ final class Writer {
         }
     }
 
-    /// Attachments are kept as opaque placeholders: an edit may move them but must not drop
-    /// them or invent new ones. Tables are the exception: Markdown can add, edit and remove them.
-    func checkAttachments(old: [Block], new: [Block]) throws(NotesError) {
-        func ids(_ blocks: [Block]) -> [String: String] {
-            var out: [String: String] = [:]
+    /// Assigns a unique placeholder slot id to each new `file://` attachment in `blocks`.
+    private static func indexNewFiles(in blocks: [Block]) -> ([Block], [(slotID: String, ref: AttachmentRef)]) {
+        var newFiles: [(slotID: String, ref: AttachmentRef)] = []
+        let indexed = blocks.map { block -> Block in
+            guard case .paragraph(var p) = block else { return block }
+            p.content = p.content.map { inline in
+                guard case .attachment(var ref) = inline, ref.filePath != nil else { return inline }
+                let slotID = "pending-file-\(newFiles.count)-\(UUID().uuidString)"
+                ref.id = slotID
+                newFiles.append((slotID, ref))
+                return .attachment(ref)
+            }
+            return .paragraph(p)
+        }
+        return (indexed, newFiles)
+    }
+
+    /// Existing attachments are protected against accidental deletion unless `allowRemove` is set.
+    /// New file attachments (`filePath != nil`) are allowed; unknown `attachment:<id>` references are refused.
+    /// Returns the ids of existing non-table attachments removed by this edit.
+    func checkAttachments(old: [Block], new: [Block], allowRemove: Bool) throws(NotesError) -> [String] {
+        func ids(_ blocks: [Block]) -> [String: AttachmentRef] {
+            var out: [String: AttachmentRef] = [:]
             for case .paragraph(let p) in blocks {
-                for case .attachment(let ref) in p.content { out[ref.id] = ref.kind }
+                for case .attachment(let ref) in p.content where ref.filePath == nil {
+                    out[ref.id] = ref
+                }
             }
             return out
         }
         let before = ids(old), after = ids(new)
-        if let missing = before.first(where: { after[$0.key] == nil && $0.value != "table" }) {
-            throw .refused("the edit would remove an attachment (\(missing.value), id \(missing.key)); keep its ![…](attachment:\(missing.key)) placeholder")
+        let removed = before.filter { after[$0.key] == nil && $0.value.kind != "table" }
+        if !allowRemove, let missing = removed.first {
+            throw .refused("the edit would remove an attachment (\(missing.value.kind), id \(missing.key)); keep its ![…](attachment:\(missing.key)) placeholder or set allow_remove_attachments")
         }
         if let unknown = after.first(where: { before[$0.key] == nil }) {
-            throw .refused("attachment:\(unknown.key) does not exist in this note; new attachments cannot be created from Markdown")
+            throw .refused("attachment:\(unknown.key) does not exist in this note; add new files with ![label](file:///path)")
         }
+        return Array(removed.keys)
     }
 
     // MARK: Edit script
@@ -263,13 +318,13 @@ final class Writer {
         try deleteCharacters(range)
     }
 
-    func insertLines(_ blocks: [Block], at line: Int) throws(NotesError) {
+    func insertLines(_ blocks: [Block], at line: Int, attachments: [String: [NSAttributedString.Key: Any]]) throws(NotesError) {
         let lines = try lineRanges()
         let built = NSMutableAttributedString()
         if line < lines.count {
             // "a\nb\n" before the existing line; each newline carries its own line's style.
             for block in blocks {
-                let (piece, style) = try attributedLine(block)
+                let (piece, style) = try attributedLine(block, attachments: attachments)
                 built.append(piece)
                 built.append(NSAttributedString(string: "\n", attributes: [Self.styleKey: style]))
             }
@@ -282,7 +337,7 @@ final class Writer {
                 let style: NSObject
                 if let joinStyle { style = joinStyle } else { style = try Self.paragraphStyle(kind: .body, indent: 0, quote: 0, basedOn: nil) }
                 built.append(NSAttributedString(string: "\n", attributes: [Self.styleKey: style]))
-                let (piece, pieceStyle) = try attributedLine(block)
+                let (piece, pieceStyle) = try attributedLine(block, attachments: attachments)
                 built.append(piece)
                 joinStyle = pieceStyle
             }
@@ -390,7 +445,15 @@ final class Writer {
                     case .unit(let u): units.append(u)
                     case .attachment(let id):
                         flushUnits()
-                        piece.append(NSAttributedString(string: "\u{FFFC}", attributes: attachments[id] ?? base))
+                        if let existing = attachments[id] {
+                            piece.append(NSAttributedString(string: "\u{FFFC}", attributes: existing))
+                        } else if let marker = try fileAttachmentMarker(for: id) {
+                            var attrs = base
+                            attrs[Reader.attachmentKey] = marker
+                            piece.append(NSAttributedString(string: "\u{FFFC}", attributes: attrs))
+                        } else {
+                            piece.append(NSAttributedString(string: "\u{FFFC}", attributes: base))
+                        }
                     }
                 }
                 flushUnits()
@@ -475,7 +538,7 @@ final class Writer {
     /// Attributes for a brand-new line: a fresh paragraph style plus the managed marks, and
     /// nothing hidden, so it looks like text typed into Notes. Returns the style too, for the
     /// newline that ends the line.
-    func attributedLine(_ block: Block) throws(NotesError) -> (NSAttributedString, NSObject) {
+    func attributedLine(_ block: Block, attachments: [String: [NSAttributedString.Key: Any]]) throws(NotesError) -> (NSAttributedString, NSObject) {
         switch block {
         case .table(let table):
             let attachment = try createTable(table)
@@ -491,7 +554,17 @@ final class Writer {
                     if p.kind != .code { Self.setMarks(run.marks, link: run.link, on: &attributes) }
                     line.append(NSAttributedString(string: run.text, attributes: attributes))
                 case .attachment(let ref):
-                    throw .refused("attachment:\(ref.id) cannot be placed in a new paragraph; keep it in its original paragraph")
+                    if ref.filePath != nil {
+                        guard let marker = try fileAttachmentMarker(for: ref.id) else {
+                            throw .failed("internal error: no prepared file attachment for \(ref.id)")
+                        }
+                        line.append(NSAttributedString(string: "\u{FFFC}", attributes: [Self.styleKey: style, Reader.attachmentKey: marker]))
+                    } else if var existing = attachments[ref.id] {
+                        existing[Self.styleKey] = style
+                        line.append(NSAttributedString(string: "\u{FFFC}", attributes: existing))
+                    } else {
+                        throw .refused("attachment:\(ref.id) cannot be placed in a new paragraph; keep it in its original paragraph")
+                    }
                 }
             }
             return (line, style)
@@ -651,8 +724,45 @@ final class Writer {
         return marker
     }
 
-    /// A table that is removed (not edited: see TableEditor) is marked for deletion the way
-    /// Notes does it.
+    // MARK: File attachments
+
+    private func fileAttachmentMarker(for slotID: String) throws(NotesError) -> NSObject? {
+        guard let markerClass = NSClassFromString("ICTTAttachment") as? NSObject.Type else {
+            throw .frameworkChanged("missing class ICTTAttachment")
+        }
+        if dryRun {
+            guard pendingFiles[slotID] != nil else { return nil }
+            let marker = markerClass.init()
+            marker.setValue(slotID, forKey: "attachmentIdentifier")
+            marker.setValue("public.data", forKey: "attachmentUTI")
+            return marker
+        }
+        return preparedFiles[slotID]?.marker
+    }
+
+    private func makeFileAttachment(url: URL, label: String) throws(NotesError) -> (marker: NSObject, id: String) {
+        guard let markerClass = NSClassFromString("ICTTAttachment") as? NSObject.Type else {
+            throw .frameworkChanged("missing class ICTTAttachment")
+        }
+        var created: AnyObject?
+        try call(note, "addAttachmentWithFileURL:") {
+            try NSShim.send(note, selector: "addAttachmentWithFileURL:", object: url as NSURL, result: &created)
+        }
+        guard let attachment = created as? NSObject, let id = attachment.value(forKey: "identifier") as? String, !id.isEmpty else {
+            throw .frameworkChanged("addAttachmentWithFileURL: returned no attachment")
+        }
+        let uti = (attachment.value(forKey: "typeUTI") as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "public.data"
+        let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedLabel.isEmpty, (attachment.value(forKey: "title") as? String ?? "").isEmpty {
+            attachment.setValue(trimmedLabel, forKey: "title")
+        }
+        let marker = markerClass.init()
+        marker.setValue(id, forKey: "attachmentIdentifier")
+        marker.setValue(uti, forKey: "attachmentUTI")
+        return (marker, id)
+    }
+
+    /// A table or file attachment that is removed is marked for deletion the way Notes does it.
     func markAttachmentDeleted(_ id: String) throws(NotesError) {
         guard !id.isEmpty else { return }
         let request = NSFetchRequest<NSManagedObject>(entityName: "ICAttachment")
@@ -660,5 +770,44 @@ final class Writer {
         request.fetchLimit = 1
         guard let attachment = try? context.fetch(request).first else { return }
         try call(attachment, "markForDeletion") { try NSShim.send(attachment, selector: "markForDeletion") }
+    }
+}
+
+/// Validates local file paths passed via `![label](file:///path)` before Notes touches them.
+public enum AttachmentFiles {
+    public static let maxBytes = 100 * 1024 * 1024
+
+    public static func validate(_ path: String) throws(NotesError) -> URL {
+        guard path.hasPrefix("/") else {
+            throw .refused("attachment path must be an absolute path: \(path)")
+        }
+        let resolved = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath()
+        let resolvedPath = resolved.path
+        let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.resolvingSymlinksInPath().path
+        let forbiddenPrefixes = [
+            home + "/Library",
+            "/System",
+            "/etc",
+            "/private/etc",
+        ]
+        for prefix in forbiddenPrefixes {
+            if resolvedPath == prefix || resolvedPath.hasPrefix(prefix + "/") {
+                throw .refused("refusing to attach a file inside \(prefix)")
+            }
+        }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: resolvedPath, isDirectory: &isDir) else {
+            throw .notFound("attachment file \(path)")
+        }
+        guard !isDir.boolValue else {
+            throw .refused("attachment path is a directory, not a file: \(path)")
+        }
+        guard FileManager.default.isReadableFile(atPath: resolvedPath) else {
+            throw .refused("attachment file is not readable: \(path)")
+        }
+        if let size = (try? resolved.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size > maxBytes {
+            throw .refused("attachment file exceeds \(maxBytes / (1024 * 1024)) MB limit: \(path)")
+        }
+        return resolved
     }
 }

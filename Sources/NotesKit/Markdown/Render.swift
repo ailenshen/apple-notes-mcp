@@ -114,7 +114,11 @@ public enum MarkdownRenderer {
                     out += replacement
                     continue
                 }
-                out += "![" + escapeText(ref.label.isEmpty ? ref.kind : ref.kind + ": " + ref.label) + "](attachment:" + ref.id + ")"
+                if let path = ref.filePath {
+                    out += "![" + escapeText(ref.label) + "](file://" + escapeURL(path) + ")"
+                } else {
+                    out += "![" + escapeText(ref.label.isEmpty ? ref.kind : ref.kind + ": " + ref.label) + "](attachment:" + ref.id + ")"
+                }
             }
         }
         transition(to: [])

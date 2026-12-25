@@ -66,6 +66,22 @@ func unitChecks() {
            "short ids expand back: \(expanded)")
     expect(MarkdownParser.parse("![image](attachment:FFFFFFFF)").expandingAttachmentIDs(from: full).attachmentIDsForChecks == ["FFFFFFFF"],
            "an unknown short id is left for the writer to refuse")
+    // Local file attachment syntax and path safety checks.
+    let parsedFile = MarkdownParser.parse("![clip](file:///tmp/L0-01%20demo.mp4)\n![中文](file:///tmp/摇摆舞 切片.mp4)")
+    expect(parsedFile == [
+        para(.body, [.attachment(AttachmentRef(id: "", kind: "file", label: "clip", filePath: "/tmp/L0-01 demo.mp4"))]),
+        para(.body, [.attachment(AttachmentRef(id: "", kind: "file", label: "中文", filePath: "/tmp/摇摆舞 切片.mp4"))]),
+    ], "file:// attachment parse: \(parsedFile)")
+    let singleAttachment = [para(.body, [.attachment(AttachmentRef(id: "4E847B23-CDE2-408A-9A26-4E8642E89BA3", kind: "image", label: ""))])]
+    let mixed = MarkdownParser.parse("![image](attachment:4E847B23)\n![clip](file:///tmp/a.mp4)").expandingAttachmentIDs(from: singleAttachment)
+    if case .paragraph(let p2) = mixed[1], case .attachment(let ref2) = p2.content.first {
+        expect(ref2.id.isEmpty && ref2.filePath == "/tmp/a.mp4", "expandingAttachmentIDs leaves pending file:// untouched: \(ref2)")
+    } else {
+        expect(false, "mixed file attachment missing")
+    }
+    for bad in ["relative/a.txt", FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Preferences").path, "/etc/hosts", "/System/Library/CoreServices/SystemVersion.plist", "/nonexistent-\(UUID().uuidString).mp4"] {
+        expect((try? AttachmentFiles.validate(bad)) == nil, "AttachmentFiles.validate should refuse \(bad)")
+    }
     // Export file names, links and destinations.
     expect(ExportFiles.name("a/b:c\nd") == "a-b-c d", "export name: \(ExportFiles.name("a/b:c\nd"))")
     expect(ExportFiles.name("") == "Untitled" && ExportFiles.name(" \u{FFFC} ") == "Untitled", "empty export name")
@@ -391,6 +407,47 @@ func writeTest() async {
     await step("edits upload to iCloud") {
         let report = try await sync.settle(id: id)
         return report.synced ? nil : "not synced after \(report.total)"
+    }
+    await step("add, protect, and remove a file attachment") {
+        let tempFile = FileManager.default.temporaryDirectory.appendingPathComponent("mcp-test-\(UUID().uuidString).txt")
+        let payload = Data("hello attachment \(UUID().uuidString)\n".utf8)
+        try payload.write(to: tempFile)
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+        let added = try repository.update(id: id, expectedVersion: nil) { blocks throws(NotesError) in
+            blocks + MarkdownParser.parse("![sample](file://\(tempFile.path))")
+        }
+        if let mismatch = added.mismatch { return "add mismatch: \(mismatch)" }
+        let afterAdd = try repository.blocks(id: id)
+        guard let attID = afterAdd.attachmentIDsForChecks.first else { return "no attachment found after add" }
+        let info = try repository.attachment(id: attID)
+        guard let storedURL = info.file, let storedData = try? Data(contentsOf: storedURL), storedData == payload else {
+            return "stored attachment data differs or missing (\(info.file?.path ?? "nil"))"
+        }
+        let addSync = try await sync.settle(id: id)
+        if !addSync.synced { return "added attachment not synced after \(addSync.total): \(addSync.state)" }
+        // Removing without allowRemoveAttachments must be refused.
+        do {
+            _ = try repository.update(id: id, expectedVersion: nil) { blocks throws(NotesError) in
+                Array(blocks.dropLast())
+            }
+            return "removing an attachment without allowRemoveAttachments was accepted"
+        } catch NotesError.refused {
+            // expected
+        }
+        // Removing with allowRemoveAttachments succeeds and marks the attachment deleted.
+        let removed = try repository.update(id: id, expectedVersion: nil, allowRemoveAttachments: true) { blocks throws(NotesError) in
+            Array(blocks.dropLast())
+        }
+        if let mismatch = removed.mismatch { return "remove mismatch: \(mismatch)" }
+        if !((try repository.blocks(id: id)).attachmentIDsForChecks.isEmpty) { return "attachment still in body after remove" }
+        do {
+            _ = try repository.attachment(id: attID)
+            return "removed attachment still readable"
+        } catch NotesError.notFound {
+            // expected
+        }
+        let removeSync = try await sync.settle(id: id)
+        return removeSync.synced ? nil : "remove not synced after \(removeSync.total)"
     }
     print("     note left for inspection:", id)
 }

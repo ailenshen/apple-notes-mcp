@@ -143,16 +143,22 @@ public enum MarkdownParser {
                 i += count
                 continue
             }
-            if c == "!", has("![", at: i), let (label, target, end) = bracketLink(chars, from: i + 1),
-                target.hasPrefix("attachment:")
-            {
-                flush()
-                let parts = label.split(separator: ":", maxSplits: 1)
-                let kind = parts.first.map { String($0) } ?? ""
-                let display = parts.count > 1 ? String(parts[1].dropFirst(parts[1].hasPrefix(" ") ? 1 : 0)) : ""
-                out.append(.attachment(AttachmentRef(id: String(target.dropFirst("attachment:".count)), kind: kind, label: display)))
-                i = end
-                continue
+            if c == "!", has("![", at: i), let (label, target, end) = bracketLink(chars, from: i + 1) {
+                if target.hasPrefix("attachment:") {
+                    flush()
+                    let parts = label.split(separator: ":", maxSplits: 1)
+                    let kind = parts.first.map { String($0) } ?? ""
+                    let display = parts.count > 1 ? String(parts[1].dropFirst(parts[1].hasPrefix(" ") ? 1 : 0)) : ""
+                    out.append(.attachment(AttachmentRef(id: String(target.dropFirst("attachment:".count)), kind: kind, label: display)))
+                    i = end
+                    continue
+                }
+                if let path = fileAttachmentPath(target) {
+                    flush()
+                    out.append(.attachment(AttachmentRef(id: "", kind: "file", label: label, filePath: path)))
+                    i = end
+                    continue
+                }
             }
             if c == "[", let (label, target, end) = bracketLink(chars, from: i) {
                 flush()
@@ -165,6 +171,19 @@ public enum MarkdownParser {
         }
         flush()
         return out.normalized()
+    }
+
+    /// Extracts a local absolute path from a `file://` target, tolerating unencoded spaces or Unicode.
+    static func fileAttachmentPath(_ target: String) -> String? {
+        guard target.hasPrefix("file://") else { return nil }
+        if let url = URL(string: target), url.isFileURL, !url.path.isEmpty {
+            return url.path
+        }
+        var rest = String(target.dropFirst("file://".count))
+        if rest.hasPrefix("localhost/") { rest = String(rest.dropFirst("localhost".count)) }
+        guard rest.hasPrefix("/") else { return nil }
+        let decoded = rest.removingPercentEncoding ?? rest
+        return decoded.isEmpty ? nil : decoded
     }
 
     /// Reads `[label](target)` starting at an opening bracket, honouring backslash escapes.

@@ -94,6 +94,7 @@ Claude never overwrites your own edits: if a note changed after Claude read it, 
 | Bold, italic, strikethrough | `**…**`, `*…*`, `~~…~~` |
 | Underline, highlight | `<u>…</u>`, `<mark>…</mark>` |
 | Link, table | `[text](url)`, `\| a \| b \|` |
+| File attachment | `![label](file:///path)` to add; `allow_remove_attachments` to remove |
 
 ## Remote Access
 
@@ -117,7 +118,6 @@ Version 2 is a rewrite in Swift, and `@latest` installs it automatically. What c
 
 ## Known Limitations
 
-- Attachments can be read, not added or removed.
 - Folders can't be moved yet.
 - Locked notes can't be read; an export lists them as not exported. Shared notes can be edited, but not deleted.
 - A table you just edited in Notes is rebuilt when Claude changes it, which resets formatting inside its cells.

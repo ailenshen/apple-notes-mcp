@@ -9,10 +9,13 @@ struct Reader {
     let context: NSManagedObjectContext
     /// Tables that exist only in a writer's dry run, by placeholder id.
     var pendingTables: [String: [[String]]] = [:]
+    /// File attachments that exist only in a writer's dry run, by placeholder id.
+    var pendingFiles: [String: AttachmentRef] = [:]
 
-    init(context: NSManagedObjectContext, pendingTables: [String: [[String]]] = [:]) {
+    init(context: NSManagedObjectContext, pendingTables: [String: [[String]]] = [:], pendingFiles: [String: AttachmentRef] = [:]) {
         self.context = context
         self.pendingTables = pendingTables
+        self.pendingFiles = pendingFiles
     }
 
     static let attachmentKey = NSAttributedString.Key("NSAttachment")
@@ -98,6 +101,7 @@ struct Reader {
 
     private func attachmentRef(_ attachment: NSObject) throws(NotesError) -> AttachmentRef {
         let id = attachment.value(forKey: "attachmentIdentifier") as? String ?? ""
+        if let pending = pendingFiles[id] { return pending }
         let uti = attachment.value(forKey: "attachmentUTI") as? String ?? ""
         if uti.hasPrefix("com.apple.notes.inlinetextattachment") {
             let inline = try fetch("ICInlineAttachment", id: id)

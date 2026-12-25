@@ -29,8 +29,8 @@ public final class SyncCoordinator {
             if state.isSynced {
                 return SyncReport(synced: true, nudge: nudged, total: clock.now - start, state: state)
             }
-            if state.noteSynced, noteSyncedAt == nil { noteSyncedAt = clock.now }
-            if let noteSyncedAt, clock.now - noteSyncedAt >= tableGrace {
+            if state.noteSynced, state.pendingAttachments.isEmpty, noteSyncedAt == nil { noteSyncedAt = clock.now }
+            if let noteSyncedAt, state.pendingAttachments.isEmpty, clock.now - noteSyncedAt >= tableGrace {
                 return SyncReport(synced: false, nudge: nudged, total: clock.now - start, state: state)
             }
             if clock.now - start >= timeout {

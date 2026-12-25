@@ -52,7 +52,7 @@ struct CreateNoteTool: Tool {
     let notes: NotesContext
     let name = "create_note"
     let title: String? = "Create a note"
-    let description = "Creates a note from Markdown; the first line is the title."
+    let description = "Creates a note from Markdown; the first line is the title. Embed local files with ![label](file:///path)."
     let inputSchema = schema([
         "markdown": stringProperty("Markdown"),
         "folder": stringProperty("Path or id; default Notes"),
@@ -300,7 +300,7 @@ struct EditNoteTool: Tool {
     let description = """
         Changes a note in one call: replace (exact text pairs from read_note, applied in order), insert \
         (Markdown at the end, the start, or under a heading), or rewrite (the whole note). Unchanged text \
-        keeps its formatting.
+        keeps its formatting. Add local files with ![label](file:///path); set allow_remove_attachments to delete existing ones.
         """
     let inputSchema = schema([
         "id": stringProperty("Note id"),
@@ -313,6 +313,7 @@ struct EditNoteTool: Tool {
         "insert": stringProperty("Markdown to add"),
         "at": stringProperty("end (default), start, or a heading's text (list items join that section's list)"),
         "rewrite": stringProperty("The whole note as Markdown"),
+        "allow_remove_attachments": ["type": "boolean", "description": "Allow deleting existing attachments omitted from the edited note"],
     ], required: ["id"])
     let annotations = ToolAnnotations(destructive: true)
 
@@ -332,13 +333,14 @@ struct EditNoteTool: Tool {
         let insert = try args.optionalString("insert").map(trimmedBlocks)
         let at = try args.optionalString("at") ?? "end"
         let rewrite = try args.optionalString("rewrite").map(trimmedBlocks)
+        let allowRemoveAttachments = try args.bool("allow_remove_attachments", default: false)
         if rewrite != nil, !pairs.isEmpty || insert != nil { throw MCPError.invalidParams("rewrite cannot be combined with replace or insert") }
         if rewrite == nil, pairs.isEmpty, insert == nil { throw MCPError.invalidParams("give replace, insert or rewrite") }
         if rewrite != nil, version == nil { throw MCPError.invalidParams("rewrite needs the version from read_note") }
         if let rewrite, rewrite.isEmpty { throw MCPError.invalidParams("rewrite must not be empty; use delete_note") }
         return try await writeResult {
             let id = try await notes.repository.resolveNoteID(ref)
-            let outcome = try await notes.repository.update(id: id, expectedVersion: version) { blocks throws(NotesError) in
+            let outcome = try await notes.repository.update(id: id, expectedVersion: version, allowRemoveAttachments: allowRemoveAttachments) { blocks throws(NotesError) in
                 if let rewrite { return rewrite }
                 var result = blocks
                 if !pairs.isEmpty {

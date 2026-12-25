@@ -80,9 +80,11 @@ public struct CloudState: Sendable, Equatable {
     /// Ids of the note's table attachments whose latest version is not uploaded yet. A table
     /// edited in place changes only its attachment, which syncs as a separate record.
     public var pendingTables: [String] = []
-    /// The note record itself is uploaded (tables aside).
+    /// Ids of non-table attachments (or their media) whose latest version is not uploaded yet.
+    public var pendingAttachments: [String] = []
+    /// The note record itself is uploaded (attachments aside).
     public var noteSynced: Bool { synced >= local }
-    public var isSynced: Bool { noteSynced && pendingTables.isEmpty }
+    public var isSynced: Bool { noteSynced && pendingTables.isEmpty && pendingAttachments.isEmpty }
 }
 
 /// AppleScript ids (x-coredata URIs) of a note and its folder, used to nudge the upload.

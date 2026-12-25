@@ -66,20 +66,28 @@ public enum Inline: Sendable, Equatable {
     case attachment(AttachmentRef)
 }
 
-/// An attachment kept as an opaque placeholder. Identity is the id; kind and label are
-/// display information for the model, so equality looks at the id only.
+/// An attachment placeholder. Existing attachments carry an `id` (`attachment:<id>`), where
+/// equality looks at `id` only; new local file attachments parsed from `![label](file:///...)`
+/// carry `filePath` and an empty `id` until created.
 public struct AttachmentRef: Sendable, Equatable {
     public var id: String
     public var kind: String
     public var label: String
+    public var filePath: String?
 
-    public init(id: String, kind: String, label: String) {
+    public init(id: String, kind: String, label: String, filePath: String? = nil) {
         self.id = id
         self.kind = kind
         self.label = label
+        self.filePath = filePath
     }
 
-    public static func == (a: AttachmentRef, b: AttachmentRef) -> Bool { a.id == b.id }
+    public static func == (a: AttachmentRef, b: AttachmentRef) -> Bool {
+        if a.filePath != nil || b.filePath != nil {
+            return a.filePath == b.filePath && a.label == b.label
+        }
+        return a.id == b.id
+    }
 }
 
 /// A Notes table. Cells are plain text: Markdown tables cannot carry cell formatting.

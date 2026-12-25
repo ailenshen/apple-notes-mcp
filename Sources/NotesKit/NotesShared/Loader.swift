@@ -13,7 +13,7 @@ enum Loader {
     /// update that changes them yields a clear error instead of a crash.
     static let required: [(class: String, classMethods: [String], instanceMethods: [String])] = [
         ("ICPersistentContainer", ["managedObjectModel", "standardStoreOptions"], []),
-        ("ICNote", [], ["mergeableString"]),
+        ("ICNote", [], ["mergeableString", "addAttachmentWithFileURL:"]),
         ("ICAttachmentTableModel", [], ["table", "setMergeableDataDirty:", "writeMergeableData"]),
         ("ICTable", [], ["stringForColumnIndex:rowIndex:", "mergeableStringForColumnID:rowID:", "setAttributedString:columnIndex:rowIndex:",
                          "identifierForColumnAtIndex:", "identifierForRowAtIndex:", "insertRowAtIndex:", "removeRowAtIndex:",
